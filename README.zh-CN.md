@@ -1,16 +1,36 @@
-# Spotify 广告跳过器
+# Spotify 网页版广告跳过
 
-一个油猴脚本，检测并切断 Spotify 网页版的音频广告，在有限次重试后自动恢复播放，并修复卡死的播放器。
+一个跑在 Spotify Web Player 上的油猴脚本：识别音频广告后先静音并尽量无损快进，必要时回退到切断媒体源，广告结束自动恢复音乐；同时支持连播广告、播放器假死恢复，以及系统媒体卡片的点赞控制。
 
-```mermaid
-flowchart LR
-  SP[open.spotify.com] -->|document-start 注入| S[油猴脚本]
-  S --> H[Hook createElement / play / WebSocket]
-  H --> D[从 now-playing bar 识别广告]
-  D -->|命中| C[pause + removeAttribute src + load]
-  C --> R[800ms 后三阶段恢复播放]
-  W[1s watchdog + MutationObserver] --> D
-  W --> G[连接守卫 · 卡住检测]
-  G -->|仍卡住| RE[派发 online / play → 自动重载]
-  L[三重上限<br/>ticks / clears / gave-up] --> C
-```
+[English](README.md) | **简体中文**
+
+**版本：** 3.9.3
+
+- [从 Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/603454)
+- [从 GitHub 安装](https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js)
+- 适用于 `https://open.spotify.com/*`，桌面浏览器和支持油猴的移动浏览器均可使用。
+
+## 它做什么
+
+- 结合播放底栏 DOM 与 Media Session 元数据提前识别广告并预静音，不依赖歌曲或广告时长。
+- 优先无损处理：提高广告播放速率并跳到接近自然结束的位置。若 metadata 一直未就绪，或 Spotify 反复撤销快进/倍速，则回退到 `pause()` + `removeAttribute('src')` + `load()`。
+- 每条广告最多清 2 次媒体源，连续广告共享最多 6 次的清源预算；单轮跳过还有 35 秒硬上限，避免无限重试拖死播放器。
+- 广告结束后自动恢复播放，并能区分连播广告，避免过早重置整组广告的安全计数。
+- 后台或切网导致播放假死时，先尝试轻量重连；仍未恢复才自动刷新，3 分钟内最多一次，且页面会显示提示。
+- 已点赞歌曲会在系统媒体卡片标题前显示 `♥`。默认把媒体卡片的**上一首**按钮映射为点赞/取消点赞切换；可在 `CONFIG` 中修改 `mediaCardLikeAction`、`mediaCardUnlikeAction` 来改键或关闭。
+
+## 隐私与权限
+
+脚本申请 `unsafeWindow`，用于在页面上下文 hook Spotify 的媒体元素、Media Session 和 WebSocket。没有统计、远程代码或数据收集。唯一主动发起的网络探测是在自动刷新前，向 `open.spotify.com` 发出的同源 `HEAD` 请求，用来确认网络是否可达。
+
+## 已知边界
+
+- 广告与点赞按钮识别依赖 Spotify 当前的 DOM、文案和 Media Session 行为，网站改版后可能需要更新。
+- 处理的是媒体元素里的音频广告，不覆盖页面插屏或所有服务端直接切流的情况。
+- 浏览器或系统直接冻结、杀掉后台标签页时，脚本无法执行；稳定后台播放仍取决于浏览器与系统省电设置。
+- 可通过 `CONFIG.autoReload = false` 关闭自动刷新。界面语言默认跟随浏览器，也可用 `CONFIG.locale` 强制指定。
+- 这不是 Spotify Premium 解锁工具；只有使用配置的媒体卡片按钮时，才会点击页面现有点赞/取消点赞控件，不会修改其他账户数据。
+
+## 原始版本与许可
+
+初版来自 [simonwep 的 gist](https://gist.github.com/simonwep/24f8cdcd6d32d86e929004013bd660ae)。这一版在其基础上重写了检测、跳过、恢复与媒体卡片逻辑。MIT License，见 [LICENSE](LICENSE)。

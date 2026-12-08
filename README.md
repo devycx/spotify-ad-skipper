@@ -1,16 +1,36 @@
 # Spotify Ad Skipper
 
-A userscript that detects and cuts audio ads in the Spotify Web Player with capped retries, then resumes playback and recovers a stalled player.
+A userscript for the Spotify Web Player that detects audio ads, mutes and fast-finishes them when possible, falls back to cutting the media source, and resumes music automatically. It also handles back-to-back ads, recovers stalled playback, and adds liked-track controls to the system media card.
 
-```mermaid
-flowchart LR
-  SP[open.spotify.com] -->|document-start 注入| S[油猴脚本]
-  S --> H[Hook createElement / play / WebSocket]
-  H --> D[从 now-playing bar 识别广告]
-  D -->|命中| C[pause + removeAttribute src + load]
-  C --> R[800ms 后三阶段恢复播放]
-  W[1s watchdog + MutationObserver] --> D
-  W --> G[连接守卫 · 卡住检测]
-  G -->|仍卡住| RE[派发 online / play → 自动重载]
-  L[三重上限<br/>ticks / clears / gave-up] --> C
-```
+**English** | [简体中文](README.zh-CN.md)
+
+**Version:** 3.9.3
+
+- [Install from Greasy Fork](https://greasyfork.org/en/scripts/603454)
+- [Install from GitHub](https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js)
+- Works on `https://open.spotify.com/*` in desktop and mobile browsers with userscript support.
+
+## What it does
+
+- Combines Spotify's now-playing DOM with Media Session metadata to detect ads early and mute them without using track duration.
+- Prefers a non-destructive fast finish: raises the ad's playback rate and seeks near its natural end. If metadata never arrives or Spotify reverses the changes, it falls back to `pause()` + `removeAttribute('src')` + `load()`.
+- Limits destructive retries to 2 source clears per ad and 6 across a back-to-back ad burst. A 35-second hard cap prevents endless retry loops.
+- Resumes playback after the ad and tracks consecutive ads without resetting their shared safety budget too early.
+- Detects stalled playback after backgrounding or network changes, tries a lightweight reconnect, and reloads only as a last resort (at most once every 3 minutes, with a visible toast).
+- Adds a `♥` prefix to the system media-card title for liked tracks. By default, the media card's **Previous** action toggles Like / Unlike; change `mediaCardLikeAction` and `mediaCardUnlikeAction` in `CONFIG` to remap or disable this behavior.
+
+## Privacy and permissions
+
+The script requests `unsafeWindow` so it can hook Spotify's media elements, Media Session, and WebSocket in the page context. It has no analytics, remote code, or data collection. Its only explicit network probe is a same-origin `HEAD` request to `open.spotify.com` used to check connectivity before an automatic reload.
+
+## Limitations
+
+- Ad and Like-button detection depends on Spotify's current DOM, labels, and Media Session behavior; a redesign may require an update.
+- It handles audio ads in media elements, not page-level interstitials or every possible server-side stream switch.
+- If the browser or OS freezes or kills the tab, the script cannot run. Background playback still depends on the browser and device battery settings.
+- Automatic reloads can be disabled with `CONFIG.autoReload = false`. UI language follows the browser by default and can be forced with `CONFIG.locale`.
+- This does not unlock Spotify Premium or modify Spotify account data beyond clicking the existing Like / Unlike controls when the configured media-card action is used.
+
+## Original version and license
+
+The first version came from [simonwep's gist](https://gist.github.com/simonwep/24f8cdcd6d32d86e929004013bd660ae). This version rewrites the detection, skipping, recovery, and media-card logic on top of it. MIT License; see [LICENSE](LICENSE).

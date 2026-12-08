@@ -1,19 +1,19 @@
 // ==UserScript==
 // @name         Spotify Ad Skipper - Auto-Skip Ads & Resume on Web Player
 // @name:en      Spotify Ad Skipper - Auto-Skip Ads & Resume on Web Player
-// @name:zh-CN   Spotify 网页版广告跳过（自动恢复播放）
+// @name:zh-CN   Spotify 网页版广告跳过 (自动恢复播放)
 // @namespace    https://github.com/devycx/spotify-ad-skipper
-// @version      3.5.1
-// @description  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music. Detects ads without relying on duration, caps retries so playback never gets stuck, and recovers a frozen player after backgrounding or network changes.
-// @description:en  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music. Detects ads without relying on duration, caps retries so playback never gets stuck, and recovers a frozen player after backgrounding or network changes.
-// @description:zh-CN  轻量级 Spotify 网页版音频广告拦截：自动跳过广告并恢复播放；不依赖时长判定，限制重试次数避免卡死，并在后台/切网导致播放器假死时自动恢复。
+// @version      3.9.3
+// @description  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
+// @description:en  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
+// @description:zh-CN  轻量级 Spotify 网页版音频广告拦截：结合 DOM 与 MediaSession 钩子提前识别并预静音广告，自动在锁屏媒体卡片同步已点赞 ♥ 标识并映射点赞/取消点赞按钮，优先无损快进触发自然结束并按需回退切断源，支持连播广告与后台事件驱动，并在后台/切网导致播放器假死时自动恢复。
 // @author       simonwep (original) / devycx (hardened)
 // @license      MIT
 // @homepageURL  https://github.com/devycx/spotify-ad-skipper
 // @supportURL   https://github.com/devycx/spotify-ad-skipper/issues
 // @updateURL    https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js
 // @downloadURL  https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js
-// @icon         https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/icon.png
+// @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMxREI5NTQiLz48cGF0aCBkPSJNMTggMjBsMTggMTItMTggMTJWMjB6bTIwIDBoNnYyNGgtNlYyMHoiIGZpbGw9IiNmZmYiLz48L3N2Zz4=
 // @match        https://open.spotify.com/*
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -25,51 +25,76 @@
     const CONFIG = {
         barTimeoutMs: 15000,
         skipCheckIntervalMs: 300,
-        watchdogIntervalMs: 1000,      // 1s watchdog for bar re-renders and zombie nodes
-        maxSkipTicks: 60,              // hard cap per skip cycle: ~18s
+        watchdogIntervalMs: 1000,       // 1s watchdog for ad fallback, bar re-renders, and zombie nodes
+        maxSkipTicks: 60,               // hard cap per skip cycle: ~18s
         maxSkipDurationMs: 35000,
-        adEndConfirmTicks: 2,          // require 2 consecutive confirmations that the ad ended
-        emptyHrefGraceTicks: 5,        // after clearing src, allow a short window where the link is empty (~1.5s)
-        resumeDelayMs: 800,            // wait for Spotify's state machine to settle before resuming
-        playFallbackDelayMs: 500,      // 500ms gives slow devices a safety buffer for activeEl.play()
-        maxClearsPerAd: 3,             // at most 3 src clears per ad session (persists across skip cycles)
-        maxTrackedElements: 6,         // max off-screen media elements to keep
+        adEndConfirmTicks: 2,           // require 2 consecutive confirmations that the ad ended
+        emptyHrefGraceTicks: 5,         // allow a short window where the link is empty during transition (~1.5s)
+        seekFallbackTicks: 8,           // Stage 1 budget (~2.4s) counted AFTER metadata (readyState >= 1) is ready
+        noMetadataFallbackTicks: 16,    // fallback to Stage 2 if metadata never loads within ~4.8s
+        interferenceFallbackCount: 2,   // escalate to Stage 2 early if Spotify actively blocks seek/rate twice
+        adFastRate: 16,                 // preferred playbackRate while fast-finishing an ad
+        resumeDelayMs: 800,             // wait for Spotify's state machine to settle before resuming
+        playFallbackDelayMs: 500,       // safety buffer for activeEl.play() on slow devices
+        maxClearsPerAd: 2,              // at most 2 destructive src clears per individual ad
+        maxBurstClears: 6,              // global cap across back-to-back ads until normal content resumes
+        maxTrackedElements: 8,          // max off-screen media elements to keep
+        adResetQuietMs: 5000,           // reset ad session if no ad signal is seen for 5s during normal playback
+
+        // ---- Lock-screen media card Like / Unlike mapping & ♥ badge ----
+        // Maps MediaSession buttons to Like / Unlike the current track.
+        // Set both to the same action (e.g. 'previoustrack') for single-button toggle; set to false to disable.
+        mediaCardLikeAction: 'previoustrack',
+        mediaCardUnlikeAction: 'previoustrack',
+        mediaCardLikeBadge: true,       // automatically prefix '♥ ' on the lock-screen title for liked songs
 
         // ---- Connection guard: Spotify connect WebSocket stalls after backgrounding / network switches ----
         connGuard: true,
-        stallMs: 10000,                // media is playing but currentTime has not moved for 10s
-        brokenConfirmMs: 5000,         // act only after a suspected stall lasts 5s
-        backgroundCheckMs: 15000,      // only check after being backgrounded for 15s+
-        resumeCheckDelayMs: 5000,      // wait 5s after returning to foreground / reconnecting
-        recoverProbeMs: 7000,          // wait 7s to verify a lightweight recovery
-        autoReload: true,              // still stalled but network is reachable -> auto reload
-        reloadCooldownMs: 180000,      // at least 3 minutes between auto reloads
+        stallMs: 10000,                 // media is playing but currentTime has not moved for 10s
+        bufferingStallMs: 25000,        // relaxed stall threshold when media is actively buffering (networkState=2, readyState<3)
+        brokenConfirmMs: 5000,          // act only after a suspected stall lasts 5s
+        backgroundCheckMs: 15000,       // only check after being backgrounded for 15s+
+        resumeCheckDelayMs: 5000,       // wait 5s after returning to foreground / reconnecting
+        recoverProbeMs: 7000,           // wait 7s to verify a lightweight recovery
+        autoReload: true,               // still stalled but network is reachable -> auto reload
+        reloadCooldownMs: 180000,       // at least 3 minutes between auto reloads
 
         // UI language: 'auto' follows the browser, or force 'en' / 'zh-CN'
         locale: 'auto',
+        // Also toggled at runtime via localStorage.setItem('__adSkipperDebug', '1')
         debug: false,
     };
 
     const MESSAGES = {
         en: {
-            recovering: 'Playback connection stalled. Trying to recover…',
+            recovering: 'Playback connection stalled. Trying to recover...',
             restored: 'Connection restored',
-            offline: 'Network offline. Will retry when the connection returns…',
-            networkPending: 'Network still unavailable. Will retry shortly…',
+            offline: 'Network offline. Will retry when the connection returns...',
+            networkPending: 'Network still unavailable. Will retry shortly...',
             reloadSuppressed: 'Connection still down. You can reload the page manually.',
-            reloading: 'Player connection is stuck. Reloading automatically…',
-            reloadedResuming: 'Page reloaded. Resuming playback…',
+            reloading: 'Player connection is stuck. Reloading automatically...',
+            reloadedResuming: 'Page reloaded. Resuming playback...',
             reloadedManual: 'Page reloaded. Press play to continue.',
+            liked: 'Liked current track',
+            alreadyLiked: 'Already in Liked Songs',
+            unliked: 'Removed from Liked Songs',
+            alreadyUnliked: 'Not in Liked Songs',
+            likeNotFound: 'Like button not found',
         },
         'zh-CN': {
-            recovering: '播放连接卡住了，正在尝试恢复…',
+            recovering: '播放连接卡住了，正在尝试恢复...',
             restored: '连接已恢复',
-            offline: '网络已断开，等待联网后自动恢复…',
-            networkPending: '网络似乎还没恢复，稍后自动重试…',
+            offline: '网络已断开，等待联网后自动恢复...',
+            networkPending: '网络似乎还没恢复，稍后自动重试...',
             reloadSuppressed: '连接仍未恢复，可手动刷新页面',
-            reloading: '连接卡死，正在自动刷新…',
-            reloadedResuming: '已自动刷新，正在恢复播放…',
+            reloading: '连接卡死，正在自动刷新...',
+            reloadedResuming: '已自动刷新，正在恢复播放...',
             reloadedManual: '已刷新，点一下播放继续',
+            liked: '已点赞当前歌曲',
+            alreadyLiked: '已在“已点赞的歌曲”中',
+            unliked: '已取消点赞',
+            alreadyUnliked: '当前歌曲未点赞',
+            likeNotFound: '未找到点赞按钮',
         },
     };
 
@@ -89,28 +114,36 @@
     const UI_LOCALE = detectLocale();
     const t = (key) => (MESSAGES[UI_LOCALE] && MESSAGES[UI_LOCALE][key]) || MESSAGES.en[key] || key;
 
+    // Outer player bar only; never bind currentBar to inner now-playing-widget (which excludes play controls)
     const BAR_SELECTORS = [
         '[data-testid="now-playing-bar"]',
+        'footer[data-testid="now-playing-bar"]',
         '.now-playing-bar',
         '.Root__now-playing-bar',
     ].join(',');
 
-    const AD_HREF_RE = /^\/(ad|ads|sponsored)\b/i;
-    // Common normal-content routes so returning to real content reliably resets the ad session
-    const NORMAL_CONTENT_HREF_RE = /^\/(track|episode|album|playlist|artist|show|mix|radio|search|collection|user|concert)\b/i;
-    // Chinese labels are kept because Spotify localizes its UI
-    const AD_TEXT_RE = /^(advertisement|sponsored|spotify\s*ad|广告|廣告)$/i;
+    const AD_PATH_RE = /^\/(ad|ads|sponsored|redirect)\b/i;
+    const NORMAL_CONTENT_PATH_RE = /^\/(track|episode|album|playlist|artist|show|mix|radio|search|collection|user|concert)\b/i;
+    const AD_TEXT_RE = /^(advertisement|sponsored|spotify\s*ad|learn\s+more|广告|廣告|赞助|贊助|赞助内容|贊助內容|了解更多|広告|광고|anuncio|publicit[eé]|werbung)$/i;
+    const AD_ARIA_RE = /\b(advertisement|sponsored)\b|(广告|廣告|赞助|贊助|広告|광고|anuncio|publicit[eé]|werbung)/i;
+    const AD_MEDIA_TITLE_RE = /^(advertisement|sponsored|spotify|spotify\s*ad|广告|廣告|広告|광고|anuncio|publicit[eé]|werbung)$/i;
+    const AD_DOC_TITLE_RE = /^(advertisement|广告|廣告)(\s*[·•\-–—]\s*spotify)?$/i;
 
-    // \b keeps English from matching playlist/player; Chinese has no trailing anchor so compounds like 播放音乐/暂停播放 still match
+    // \b keeps English from matching playlist/player; Chinese has no trailing anchor so compounds still match
     const PLAY_LABEL_RE = /^(?:(play|resume)\b|播放)/i;
     const PAUSE_LABEL_RE = /^(?:pause\b|暂停|暫停)/i;
+    const LIKE_LABEL_RE = /(\blike\b|\bunlike\b|\bheart\b|add to liked|save to your library|add to your library|add to playlist|remove from your library|remove from liked|喜欢|喜歡|喜爱|喜愛|已点赞|已按讚|音乐库|音樂庫|收藏|点赞|按讚)/i;
+    const UNLIKED_STATE_RE = /(^(like|save|喜欢|喜歡|点赞|收藏)\b|save to|add to liked|add to your library|保存到|保存至|添加到.*已点赞|添加到.*喜欢|添加到.*音乐库|儲存至|加入.*喜歡|加入.*音樂庫)/i;
+    const LIKED_STATE_RE = /(\bunlike\b|remove from|add to playlist|已保存|已添加|已儲存|已喜欢|已喜歡|取消喜欢|取消喜歡|取消点赞|取消按讚|从.*移除|從.*移除)/i;
+    const LIKED_SONGS_ROW_RE = /(liked songs|已点赞的歌曲|已按讚的歌曲|お気に入りの曲|좋아요 표시한 곡)/i;
+    const POPOVER_DONE_RE = /^(done|save|完成|保存|儲存|完了|완료)$/i;
 
     // Strictly validate play/pause buttons; never hit Shuffle / Previous / Next / Repeat
     const PLAY_BUTTON_FNS = [
         (root) => root.querySelector('[data-testid="control-button-playpause"]'),
         (root) => {
             const buttons = root.querySelectorAll(
-                '.player-controls__buttons button, [data-testid="now-playing-bar"] button'
+                '.player-controls__buttons button, [data-testid="now-playing-bar"] button, footer button'
             );
             for (const btn of buttons) {
                 const title = (btn.getAttribute('title') || '').trim();
@@ -126,7 +159,16 @@
         },
     ];
 
-    const log = (...args) => { if (CONFIG.debug) console.log('[AdSkipper]', ...args); };
+    function isDebugEnabled() {
+        if (CONFIG.debug) return true;
+        try {
+            return localStorage.getItem('__adSkipperDebug') === '1';
+        } catch (e) {
+            return false;
+        }
+    }
+
+    const log = (...args) => { if (isDebugEnabled()) console.log('[AdSkipper]', ...args); };
     const warn = (...args) => { console.warn('[AdSkipper]', ...args); };
     const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
 
@@ -172,6 +214,22 @@
         });
     }
 
+    function parseHref(rawHref) {
+        if (!rawHref) return null;
+        const trimmed = String(rawHref).trim();
+        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('javascript:')) return null;
+        try {
+            return new URL(trimmed, location.origin);
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function isSpotifyHost(hostname) {
+        const host = String(hostname || '').toLowerCase();
+        return host === 'spotify.com' || host.endsWith('.spotify.com');
+    }
+
     // ==================== State ====================
     const trackedElements = new Set();
     let mediaElement = null;
@@ -184,39 +242,57 @@
     let bodyCheckTimer = null;
     let resumeTimer = null;
 
+    // mediaSession Like / Unlike mapping state
+    let origSetActionHandler = null;
+    let isUpdatingMetaBadge = false;
+    let badgeSyncTimers = [];
+    let likeActionBusy = false;
+
     // connection guard state
     let hiddenAt = 0;
     let lastAdvanceAt = Date.now();
     let lastMediaTime = -1;
+    let lastTrackedEl = null;
     let brokenSince = 0;
-    let lastRecoveryAt = 0;
+    let nextRecoveryAllowedAt = 0;
     let pendingRecoveryReason = '';
     let connEventsBound = false;
+    let isSyntheticOnline = false;
     let recoveryTimer = null;
     let recoveryProbeTimer = null;
     let reloadTimer = null;
     let visualCheckTimer = null;
+    let playClickCheckTimer = null;
+    let playClickBaselineTime = -1;
+    let playClickSawProgress = false;
     let toastEl = null;
     let toastTimer = null;
 
     let skipActive = false;
     let skipStart = 0;
     let currentSkipTicks = 0;
+    let stage1ReadyTicks = 0;
+    let stage1NoMetaTicks = 0;
+    let stage1InterferenceCount = 0;
+    let lastStage1DriveAt = 0;
     let adEndConfirmCount = 0;
     let wePausedIt = false;
-    let lastClearedSrc = '';
+    let lastClearedSig = '';
+    let nonAdSince = 0;
 
-    // ad session state persisted across skip cycles
+    // per-ad & burst session state
+    let currentAdFingerprint = '';
     let adSessionClears = 0;
+    let totalAdBurstClears = 0;
     let adSessionGaveUp = false;
 
-    // ==================== Media element lifecycle & hooks ====================
+    // ==================== Media element & MediaSession hooks ====================
     (function injectMediaHooks() {
         try {
             const Doc = pageWindow.Document;
             if (Doc && Doc.prototype) {
                 const origCreate = Doc.prototype.createElement;
-                if (typeof origCreate === 'function' && !origCreate.__adSkipperPatchedV3) {
+                if (typeof origCreate === 'function' && !origCreate.__adSkipperPatchedV39) {
                     const patched = function (tagName, options) {
                         const el = origCreate.call(this, tagName, options);
                         try {
@@ -225,25 +301,110 @@
                         } catch (e) { /* ignore */ }
                         return el;
                     };
-                    patched.__adSkipperPatchedV3 = true;
+                    patched.__adSkipperPatchedV39 = true;
                     Doc.prototype.createElement = patched;
+                }
+
+                const origCreateNS = Doc.prototype.createElementNS;
+                if (typeof origCreateNS === 'function' && !origCreateNS.__adSkipperPatchedV39) {
+                    const patchedNS = function (ns, tagName, options) {
+                        const el = origCreateNS.call(this, ns, tagName, options);
+                        try {
+                            const tag = String(tagName).toLowerCase();
+                            if (tag === 'video' || tag === 'audio') registerMediaElement(el);
+                        } catch (e) { /* ignore */ }
+                        return el;
+                    };
+                    patchedNS.__adSkipperPatchedV39 = true;
+                    Doc.prototype.createElementNS = patchedNS;
                 }
             }
 
-            const MediaProto = pageWindow.HTMLMediaElement && pageWindow.HTMLMediaElement.prototype;
-            if (MediaProto && typeof MediaProto.play === 'function' && !MediaProto.play.__adSkipperPatchedV3) {
-                const origPlay = MediaProto.play;
-                const patchedPlay = function (...args) {
-                    try {
-                        registerMediaElement(this);
-                        this.__lastActiveAt = Date.now();
-                        mediaElement = this;
-                    } catch (e) { /* ignore */ }
-                    return origPlay.apply(this, args);
-                };
-                patchedPlay.__adSkipperPatchedV3 = true;
-                MediaProto.play = patchedPlay;
+            if (typeof pageWindow.Audio === 'function' && !pageWindow.Audio.__adSkipperPatchedV39) {
+                const OrigAudio = pageWindow.Audio;
+                const WrappedAudio = new Proxy(OrigAudio, {
+                    construct(target, args) {
+                        const el = Reflect.construct(target, args, target);
+                        try { registerMediaElement(el); } catch (e) { /* ignore */ }
+                        return el;
+                    },
+                });
+                try { Object.defineProperty(OrigAudio, '__adSkipperPatchedV39', { value: true }); } catch (e) { /* ignore */ }
+                pageWindow.Audio = WrappedAudio;
             }
+
+            const MediaProto = pageWindow.HTMLMediaElement && pageWindow.HTMLMediaElement.prototype;
+            if (MediaProto) {
+                if (typeof MediaProto.play === 'function' && !MediaProto.play.__adSkipperPatchedV39) {
+                    const origPlay = MediaProto.play;
+                    const patchedPlay = function (...args) {
+                        try {
+                            registerMediaElement(this);
+                            this.__lastActiveAt = Date.now();
+                            mediaElement = this;
+                            if (!skipActive && isAdPlayingStrong()) {
+                                muteElementSafely(this);
+                                scheduleSkip();
+                            }
+                        } catch (e) { /* ignore */ }
+                        return origPlay.apply(this, args);
+                    };
+                    patchedPlay.__adSkipperPatchedV39 = true;
+                    MediaProto.play = patchedPlay;
+                }
+
+                if (typeof MediaProto.load === 'function' && !MediaProto.load.__adSkipperPatchedV39) {
+                    const origLoad = MediaProto.load;
+                    const patchedLoad = function (...args) {
+                        try {
+                            registerMediaElement(this);
+                            this.__lastActiveAt = Date.now();
+                        } catch (e) { /* ignore */ }
+                        return origLoad.apply(this, args);
+                    };
+                    patchedLoad.__adSkipperPatchedV39 = true;
+                    MediaProto.load = patchedLoad;
+                }
+            }
+
+            const MSProto = pageWindow.MediaSession && pageWindow.MediaSession.prototype;
+            if (MSProto) {
+                if (!MSProto.__adSkipperMetaHookedV39) {
+                    const desc = Object.getOwnPropertyDescriptor(MSProto, 'metadata');
+                    if (desc && typeof desc.set === 'function' && desc.configurable) {
+                        Object.defineProperty(MSProto, 'metadata', {
+                            configurable: true,
+                            enumerable: desc.enumerable,
+                            get: desc.get,
+                            set(value) {
+                                const ret = desc.set.call(this, value);
+                                if (!isUpdatingMetaBadge) {
+                                    try { onMediaSessionMetadataSet(value); } catch (e) { /* ignore */ }
+                                }
+                                return ret;
+                            },
+                        });
+                        try { Object.defineProperty(MSProto, '__adSkipperMetaHookedV39', { value: true }); } catch (e) { /* ignore */ }
+                        log('mediaSession metadata hook installed');
+                    }
+                }
+
+                if (typeof MSProto.setActionHandler === 'function' && !MSProto.setActionHandler.__adSkipperActionHookedV39) {
+                    origSetActionHandler = MSProto.setActionHandler;
+                    const patchedSetAction = function (action, handler) {
+                        const hijacked = resolveMediaCardHandler(action);
+                        if (hijacked) {
+                            log(`intercepted mediaSession.setActionHandler('${action}')`);
+                            return origSetActionHandler.call(this, action, hijacked);
+                        }
+                        return origSetActionHandler.call(this, action, handler);
+                    };
+                    patchedSetAction.__adSkipperActionHookedV39 = true;
+                    MSProto.setActionHandler = patchedSetAction;
+                    log('mediaSession setActionHandler hook installed');
+                }
+            }
+
             log('media hooks installed');
         } catch (e) {
             log('injectMediaHooks failed', e);
@@ -253,18 +414,398 @@
     // Hook WebSocket before the page opens its connection so Spotify connect closes are observable
     injectConnHooks();
 
+    // ==================== Lock-screen Media Card Like / Unlike & ♥ Badge ====================
+    function resolveMediaCardHandler(action) {
+        if (!action) return null;
+        const likeAct = CONFIG.mediaCardLikeAction;
+        const unlikeAct = CONFIG.mediaCardUnlikeAction;
+        if (likeAct && unlikeAct && likeAct === unlikeAct && action === likeAct) {
+            return handleMediaCardToggleLike;
+        }
+        if (likeAct && action === likeAct) return handleMediaCardLike;
+        if (unlikeAct && action === unlikeAct) return handleMediaCardUnlike;
+        return null;
+    }
+
+    function isInsideNonPlayerArea(el) {
+        if (!el || typeof el.closest !== 'function') return false;
+        return Boolean(el.closest(
+            '[data-testid="tracklist-row"], [role="row"], [data-testid="action-bar-row"], [data-testid="entity-header"]'
+        ));
+    }
+
+    function isNonLikeControlButton(btn) {
+        if (!btn) return true;
+        const tid = (btn.getAttribute('data-testid') || '').toLowerCase();
+        if (
+            tid.includes('shuffle') || tid.includes('repeat') || tid.includes('mute') ||
+            tid.includes('playpause') || tid.includes('skip') || tid.includes('volume') ||
+            tid.includes('queue') || tid.includes('lyrics') || tid.includes('device') ||
+            tid.includes('share') || tid.includes('more') || tid.includes('close')
+        ) {
+            return true;
+        }
+        const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).trim();
+        if (PLAY_LABEL_RE.test(label) || PAUSE_LABEL_RE.test(label)) return true;
+        return false;
+    }
+
+    function findLikeButtonInRoot(root) {
+        if (!root) return null;
+        const selectors = [
+            '[data-testid="now-playing-widget"] button[data-testid="control-button-heart"]',
+            '[data-testid="now-playing-widget"] button[data-testid="add-button"]',
+            '[data-testid="now-playing-widget"] button[aria-checked]',
+            'button[data-testid="control-button-heart"]',
+            'button[data-testid="add-button"]',
+            'button[data-testid*="heart" i]',
+            'button[data-testid*="like" i]',
+            'button[aria-checked]',
+            'button[aria-pressed]',
+        ];
+        for (const sel of selectors) {
+            try {
+                const nodes = root.querySelectorAll(sel);
+                for (const btn of nodes) {
+                    if (!btn || !btn.isConnected || isInsideNonPlayerArea(btn) || isNonLikeControlButton(btn)) continue;
+                    if (sel === 'button[aria-checked]' || sel === 'button[aria-pressed]') {
+                        const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).trim();
+                        if (label && !LIKE_LABEL_RE.test(label) && !UNLIKED_STATE_RE.test(label) && !LIKED_STATE_RE.test(label)) continue;
+                    }
+                    return btn;
+                }
+            } catch (e) { /* ignore */ }
+        }
+        try {
+            const buttons = root.querySelectorAll('button');
+            for (const btn of buttons) {
+                if (!btn || !btn.isConnected || isInsideNonPlayerArea(btn) || isNonLikeControlButton(btn)) continue;
+                const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).trim();
+                if (label && (LIKE_LABEL_RE.test(label) || UNLIKED_STATE_RE.test(label) || LIKED_STATE_RE.test(label))) {
+                    return btn;
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    function getLikeButton() {
+        // 1. Desktop / standard now-playing-bar & widget
+        const barRoots = [];
+        if (currentBar && currentBar.isConnected) barRoots.push(currentBar);
+        try {
+            const widget = document.querySelector('[data-testid="now-playing-widget"]');
+            if (widget && widget.isConnected && !barRoots.includes(widget)) barRoots.push(widget);
+        } catch (e) { /* ignore */ }
+
+        for (const r of barRoots) {
+            const found = findLikeButtonInRoot(r);
+            if (found) return found;
+        }
+
+        // 2. Mobile full-screen Now Playing sheet: walk up from active Play/Pause button (up to 12 levels, allow inside <main>)
+        const playBtn = getPlayButton();
+        if (playBtn && playBtn.isConnected) {
+            let node = playBtn.parentElement;
+            for (let depth = 0; depth < 12 && node && node !== document.body && node !== document.documentElement; depth++) {
+                const found = findLikeButtonInRoot(node);
+                if (found) return found;
+                node = node.parentElement;
+            }
+        }
+
+        // 3. Fallback: player dialogs / portals / footers (still strictly excluding tracklist rows & playlist headers)
+        try {
+            const extraRoots = document.querySelectorAll('[role="dialog"], [data-testid*="now-playing"], [class*="now-playing"], footer');
+            for (const r of extraRoots) {
+                const found = findLikeButtonInRoot(r);
+                if (found) return found;
+            }
+        } catch (e) { /* ignore */ }
+
+        return null;
+    }
+
+    function isLikeButtonChecked(btn) {
+        if (!btn) return false;
+        const checked = btn.getAttribute('aria-checked');
+        if (checked === 'true') return true;
+        if (checked === 'false') return false;
+        const pressed = btn.getAttribute('aria-pressed');
+        if (pressed === 'true') return true;
+        if (pressed === 'false') return false;
+        const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).trim();
+        if (!label) return false;
+        if (UNLIKED_STATE_RE.test(label)) return false;
+        return LIKED_STATE_RE.test(label);
+    }
+
+    function applyMediaCardLikedBadge(liked) {
+        if (!CONFIG.mediaCardLikeBadge) return;
+        try {
+            const ms = navigator.mediaSession;
+            if (!ms || !ms.metadata) return;
+            const meta = ms.metadata;
+            const rawTitle = String(meta.title || '');
+            if (!rawTitle) return;
+
+            const baseTitle = rawTitle.replace(/^♥\s+/, '');
+            if (!baseTitle || AD_MEDIA_TITLE_RE.test(baseTitle)) return;
+
+            const desiredTitle = liked ? ('♥ ' + baseTitle) : baseTitle;
+            if (rawTitle === desiredTitle) return;
+
+            const nextInit = {
+                title: desiredTitle,
+                artist: meta.artist || '',
+                album: meta.album || '',
+                artwork: Array.isArray(meta.artwork) ? meta.artwork : [],
+            };
+            isUpdatingMetaBadge = true;
+            try {
+                ms.metadata = (typeof pageWindow.MediaMetadata === 'function')
+                    ? new pageWindow.MediaMetadata(nextInit)
+                    : nextInit;
+            } finally {
+                isUpdatingMetaBadge = false;
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    function syncMediaCardLikeBadge() {
+        if (!CONFIG.mediaCardLikeBadge || skipActive || isAdPlayingStrong()) return;
+        const btn = getLikeButton();
+        if (!btn) return;
+        applyMediaCardLikedBadge(isLikeButtonChecked(btn));
+    }
+
+    function scheduleBadgeSync() {
+        if (!CONFIG.mediaCardLikeBadge) return;
+        for (const id of badgeSyncTimers) clearTimeout(id);
+        badgeSyncTimers = [];
+        syncMediaCardLikeBadge();
+        for (const delay of [350, 1000]) {
+            badgeSyncTimers.push(setTimeout(() => syncMediaCardLikeBadge(), delay));
+        }
+    }
+
+    function bindMediaCardHandlers() {
+        try {
+            const ms = navigator.mediaSession;
+            if (!ms) return;
+            const setter = origSetActionHandler || ms.setActionHandler;
+            if (typeof setter !== 'function') return;
+
+            const actions = new Set();
+            if (CONFIG.mediaCardLikeAction) actions.add(CONFIG.mediaCardLikeAction);
+            if (CONFIG.mediaCardUnlikeAction) actions.add(CONFIG.mediaCardUnlikeAction);
+
+            for (const action of actions) {
+                const fn = resolveMediaCardHandler(action);
+                if (fn) {
+                    try { setter.call(ms, action, fn); } catch (e) { /* ignore unsupported action */ }
+                }
+            }
+        } catch (e) {
+            log('bindMediaCardHandlers failed', e);
+        }
+    }
+
+    function handleMediaCardLike() {
+        if (skipActive || isAdPlayingStrong()) {
+            log('mediaCardLike ignored: ad is playing');
+            return;
+        }
+        const btn = getLikeButton();
+        if (!btn) {
+            log('mediaCardLike: like button not found');
+            toast(t('likeNotFound'), 2500);
+            return;
+        }
+
+        if (isLikeButtonChecked(btn)) {
+            log('mediaCardLike: track already liked');
+            applyMediaCardLikedBadge(true);
+            toast(t('alreadyLiked'), 2500);
+            return;
+        }
+
+        try {
+            btn.click();
+            log('mediaCardLike: clicked Like button');
+            applyMediaCardLikedBadge(true);
+            toast(t('liked'), 2500);
+            scheduleBadgeSync();
+        } catch (e) {
+            log('mediaCardLike click failed', e);
+        }
+    }
+
+    function tryUncheckLikedSongsInPopover() {
+        try {
+            const containers = document.querySelectorAll('[role="dialog"], [data-tippy-root], [data-testid="context-menu"]');
+            for (const box of containers) {
+                const rows = box.querySelectorAll('button, [role="checkbox"], [role="option"], [role="menuitemcheckbox"], li');
+                let targetRow = null;
+                for (const row of rows) {
+                    const txt = ((row.textContent || '') + ' ' + (row.getAttribute('aria-label') || '')).trim();
+                    if (txt && LIKED_SONGS_ROW_RE.test(txt)) {
+                        targetRow = row;
+                        break;
+                    }
+                }
+                if (!targetRow) continue;
+
+                const checkbox = targetRow.querySelector('input[type="checkbox"], [aria-checked="true"]') || targetRow;
+                checkbox.click();
+                log('mediaCardUnlike: unchecked Liked Songs in popover');
+
+                setTimeout(() => {
+                    try {
+                        const buttons = box.querySelectorAll('button');
+                        for (const b of buttons) {
+                            const label = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+                            if (label && POPOVER_DONE_RE.test(label)) {
+                                b.click();
+                                log('mediaCardUnlike: clicked popover Done');
+                                break;
+                            }
+                        }
+                    } catch (e) { /* ignore */ }
+                    setTimeout(() => {
+                        likeActionBusy = false;
+                        syncMediaCardLikeBadge();
+                        toast(t('unliked'), 2500);
+                    }, 200);
+                }, 150);
+                return true;
+            }
+        } catch (e) { /* ignore */ }
+        return false;
+    }
+
+    function handleMediaCardUnlike() {
+        if (skipActive || isAdPlayingStrong()) {
+            log('mediaCardUnlike ignored: ad is playing');
+            return;
+        }
+        const btn = getLikeButton();
+        if (!btn) {
+            log('mediaCardUnlike: like button not found');
+            toast(t('likeNotFound'), 2500);
+            return;
+        }
+
+        if (!isLikeButtonChecked(btn)) {
+            log('mediaCardUnlike: track already not liked');
+            applyMediaCardLikedBadge(false);
+            toast(t('alreadyUnliked'), 2500);
+            return;
+        }
+
+        try {
+            btn.click();
+            likeActionBusy = true;
+            log('mediaCardUnlike: clicked Like button to unlike');
+        } catch (e) {
+            log('mediaCardUnlike click failed', e);
+            return;
+        }
+
+        // Wait briefly: legacy heart toggles directly; modern add-button opens a playlist popover
+        setTimeout(() => {
+            const liveBtn = getLikeButton() || btn;
+            if (!isLikeButtonChecked(liveBtn)) {
+                likeActionBusy = false;
+                applyMediaCardLikedBadge(false);
+                toast(t('unliked'), 2500);
+                return;
+            }
+            if (!tryUncheckLikedSongsInPopover()) {
+                likeActionBusy = false;
+                syncMediaCardLikeBadge();
+            }
+        }, 300);
+    }
+
+    function handleMediaCardToggleLike() {
+        if (likeActionBusy) return;
+        if (skipActive || isAdPlayingStrong()) return;
+        const btn = getLikeButton();
+        if (!btn) {
+            toast(t('likeNotFound'), 2500);
+            return;
+        }
+        if (isLikeButtonChecked(btn)) {
+            handleMediaCardUnlike();
+        } else {
+            handleMediaCardLike();
+        }
+    }
+
+    function onMediaSessionMetadataSet(meta) {
+        if (!meta) return;
+        const title = String(meta.title || '').trim();
+        const artist = String(meta.artist || '').trim();
+        const album = String(meta.album || '').trim();
+
+        if (title && !artist && !album && AD_MEDIA_TITLE_RE.test(title)) {
+            log('mediaSession pre-detected ad metadata:', title);
+            for (const el of getCandidateAdElements()) {
+                muteElementSafely(el);
+            }
+            if (!skipActive) {
+                scheduleSkip(true);
+            }
+            return;
+        }
+
+        if (title && artist && !AD_MEDIA_TITLE_RE.test(title)) {
+            bindMediaCardHandlers();
+            scheduleBadgeSync();
+            if (!skipActive && !isAdPlayingStrong()) {
+                resetAdSession();
+            }
+        }
+    }
+
+    function scanExistingMediaElements() {
+        try {
+            const nodes = document.querySelectorAll('audio, video');
+            for (const el of nodes) {
+                registerMediaElement(el);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
     function hasMediaSource(el) {
         if (!el) return false;
         return Boolean(el.currentSrc || el.src || el.getAttribute('src') || el.srcObject);
     }
 
+    function getMediaSignature(el) {
+        if (!el) return '';
+        if (el.currentSrc) return 'c:' + el.currentSrc;
+        if (el.src) return 's:' + el.src;
+        const attr = el.getAttribute('src');
+        if (attr) return 'a:' + attr;
+        if (el.srcObject) {
+            if (!el.__adSkipperSrcObjId) {
+                el.__adSkipperSrcObjId = 'obj:' + Date.now() + ':' + Math.random();
+            }
+            return el.__adSkipperSrcObjId;
+        }
+        return '';
+    }
+
     function isMediaElementDead(el) {
         if (!el || !trackedElements.has(el)) return true;
+        if (!el.paused) return false;
         if (el.isConnected) {
             el.__everConnected = true;
             return false;
         }
-        return Boolean(el.__everConnected);
+        return Boolean(el.__everConnected && !hasMediaSource(el));
     }
 
     function muteElementSafely(el) {
@@ -277,23 +818,71 @@
         } catch (e) { /* ignore */ }
     }
 
-    function restoreMutedElements() {
-        for (const el of trackedElements) {
-            if (el.__adSkipperMuted) {
-                try { el.muted = false; } catch (e) { /* ignore */ }
-                el.__adSkipperMuted = false;
+    function setFastRateSafely(el) {
+        if (!el) return;
+        try {
+            if (!el.__adSkipperRateModified) {
+                el.__adSkipperOrigRate = (Number.isFinite(el.playbackRate) && el.playbackRate > 0)
+                    ? el.playbackRate
+                    : 1;
+                el.__adSkipperRateModified = true;
             }
+            const candidates = [CONFIG.adFastRate, 8, 4];
+            for (const rate of candidates) {
+                try {
+                    if (el.playbackRate !== rate) {
+                        el.__adSkipperSettingRate = true;
+                        try { el.playbackRate = rate; } finally { el.__adSkipperSettingRate = false; }
+                    }
+                    break;
+                } catch (e) { /* try lower rate */ }
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    function restoreSingleElement(el, restoreMute = true) {
+        if (!el) return;
+        if (el.__adSkipperRateModified) {
+            const origRate = (Number.isFinite(el.__adSkipperOrigRate) && el.__adSkipperOrigRate > 0)
+                ? el.__adSkipperOrigRate
+                : 1;
+            try {
+                el.__adSkipperSettingRate = true;
+                try { el.playbackRate = origRate; } finally { el.__adSkipperSettingRate = false; }
+            } catch (e) { /* ignore */ }
+            el.__adSkipperRateModified = false;
+            el.__adSkipperOrigRate = 1;
+        }
+        if (restoreMute && el.__adSkipperMuted) {
+            try { el.muted = false; } catch (e) { /* ignore */ }
+            el.__adSkipperMuted = false;
         }
     }
 
-    function resetAdSession() {
-        if (adSessionClears > 0 || adSessionGaveUp) {
-            log('ad session reset');
+    function restoreModifiedElements() {
+        for (const el of trackedElements) {
+            restoreSingleElement(el, true);
         }
+    }
+
+    function resetSingleAdAttempt(newFingerprint = '') {
         adSessionClears = 0;
         adSessionGaveUp = false;
-        lastClearedSrc = '';
-        restoreMutedElements();
+        lastClearedSig = '';
+        stage1ReadyTicks = 0;
+        stage1NoMetaTicks = 0;
+        stage1InterferenceCount = 0;
+        currentAdFingerprint = newFingerprint;
+    }
+
+    function resetAdSession() {
+        if (adSessionClears > 0 || totalAdBurstClears > 0 || adSessionGaveUp) {
+            log('ad session reset (full)');
+        }
+        resetSingleAdAttempt('');
+        totalAdBurstClears = 0;
+        nonAdSince = 0;
+        restoreModifiedElements();
     }
 
     function registerMediaElement(el) {
@@ -303,6 +892,10 @@
         el.__createdAt = now;
         el.__lastActiveAt = now;
         el.__adSkipperMuted = false;
+        el.__adSkipperRateModified = false;
+        el.__adSkipperOrigRate = 1;
+        el.__adSkipperSettingRate = false;
+        el.__adSkipperLastSeekTarget = -1;
         trackedElements.add(el);
 
         if (!mediaElement || isMediaElementDead(mediaElement) || (!hasMediaSource(mediaElement) && mediaElement.paused)) {
@@ -313,23 +906,85 @@
         const onActivate = () => {
             if (el.isConnected) el.__everConnected = true;
             el.__lastActiveAt = Date.now();
-            lastAdvanceAt = Date.now(); // reset stall timer when playback starts again
+            lastAdvanceAt = Date.now();
             if (hasMediaSource(el) || !el.paused) {
                 mediaElement = el;
+            }
+            if (!el.paused) {
+                playClickSawProgress = true;
+            }
+            if (isAdPlayingStrong()) {
+                muteElementSafely(el);
+                if (!skipActive) {
+                    scheduleSkip(document.visibilityState !== 'visible');
+                } else {
+                    driveAdSkipStepThrottled();
+                }
+            }
+        };
+
+        const onTimeUpdate = () => {
+            if (!el.paused && !el.ended) {
+                lastAdvanceAt = Date.now();
+                playClickSawProgress = true;
+            }
+            if (!isAdPlayingStrong()) return;
+            muteElementSafely(el);
+            if (!skipActive) {
+                scheduleSkip(document.visibilityState !== 'visible');
+            } else {
+                driveAdSkipStepThrottled();
+            }
+        };
+
+        const onVolumeChange = () => {
+            if ((skipActive || adSessionGaveUp) && !el.muted && isAdPlayingStrong()) {
+                muteElementSafely(el);
+            }
+        };
+
+        const onRateChange = () => {
+            if (skipActive && !el.__adSkipperSettingRate && el.__adSkipperRateModified && el.playbackRate < 2 && isAdPlayingStrong()) {
+                stage1InterferenceCount++;
+                log(`playbackRate interference detected (#${stage1InterferenceCount}, rate=${el.playbackRate})`);
+            }
+        };
+
+        const onEnded = () => {
+            if (el.__adSkipperRateModified) {
+                restoreSingleElement(el, !isAdPlayingStrong());
             }
         };
 
         el.addEventListener('play', onActivate, { passive: true });
+        el.addEventListener('playing', onActivate, { passive: true });
         el.addEventListener('loadedmetadata', onActivate, { passive: true });
-        el.__adSkipperOnActivate = onActivate;
+        el.addEventListener('loadeddata', onActivate, { passive: true });
+        el.addEventListener('canplay', onActivate, { passive: true });
+        el.addEventListener('durationchange', onActivate, { passive: true });
+        el.addEventListener('timeupdate', onTimeUpdate, { passive: true });
+        el.addEventListener('volumechange', onVolumeChange, { passive: true });
+        el.addEventListener('ratechange', onRateChange, { passive: true });
+        el.addEventListener('ended', onEnded, { passive: true });
+
+        el.__adSkipperHandlers = {
+            onActivate,
+            onTimeUpdate,
+            onVolumeChange,
+            onRateChange,
+            onEnded,
+        };
 
         try {
             const mo = new MutationObserver(() => {
                 if (el.isConnected) el.__everConnected = true;
                 el.__lastActiveAt = Date.now();
+                el.__adSkipperSrcObjId = '';
+                el.__adSkipperLastSeekTarget = -1;
                 if (hasMediaSource(el)) mediaElement = el;
-                if (!skipActive && isAdPlayingStrong()) {
-                    scheduleSkip();
+                if (isAdPlayingStrong()) {
+                    muteElementSafely(el);
+                    if (!skipActive) scheduleSkip(document.visibilityState !== 'visible');
                 }
             });
             mo.observe(el, { attributes: true, attributeFilter: ['src'] });
@@ -345,15 +1000,25 @@
             try { el.__adSkipperSrcObserverV3.disconnect(); } catch (e) { /* ignore */ }
             el.__adSkipperSrcObserverV3 = null;
         }
-        if (el.__adSkipperOnActivate) {
+        if (el.__adSkipperHandlers) {
+            const h = el.__adSkipperHandlers;
             try {
-                el.removeEventListener('play', el.__adSkipperOnActivate);
-                el.removeEventListener('loadedmetadata', el.__adSkipperOnActivate);
+                el.removeEventListener('play', h.onActivate);
+                el.removeEventListener('playing', h.onActivate);
+                el.removeEventListener('loadedmetadata', h.onActivate);
+                el.removeEventListener('loadeddata', h.onActivate);
+                el.removeEventListener('canplay', h.onActivate);
+                el.removeEventListener('durationchange', h.onActivate);
+                el.removeEventListener('timeupdate', h.onTimeUpdate);
+                el.removeEventListener('volumechange', h.onVolumeChange);
+                el.removeEventListener('ratechange', h.onRateChange);
+                el.removeEventListener('ended', h.onEnded);
             } catch (e) { /* ignore */ }
-            el.__adSkipperOnActivate = null;
+            el.__adSkipperHandlers = null;
         }
         trackedElements.delete(el);
         if (mediaElement === el) mediaElement = null;
+        if (lastTrackedEl === el) lastTrackedEl = null;
     }
 
     function pruneTrackedElements() {
@@ -361,7 +1026,7 @@
         for (const el of Array.from(trackedElements)) {
             if (el.isConnected) el.__everConnected = true;
 
-            if (el.__everConnected && !el.isConnected) {
+            if (el.__everConnected && !el.isConnected && el.paused && !hasMediaSource(el)) {
                 cleanupMediaElement(el);
                 continue;
             }
@@ -383,6 +1048,20 @@
                 }
             }
         }
+    }
+
+    function getCandidateAdElements() {
+        scanExistingMediaElements();
+        pruneTrackedElements();
+        const active = [];
+        for (const el of trackedElements) {
+            if (!el.paused || hasMediaSource(el)) {
+                active.push(el);
+            }
+        }
+        if (active.length > 0) return active;
+        const primary = getActiveMediaElement();
+        return primary ? [primary] : [];
     }
 
     function getActiveMediaElement() {
@@ -451,36 +1130,127 @@
     }
 
     // ==================== Ad detection ====================
-    function getNowPlayingLink() {
+    function getNowPlayingLinks() {
         const root = getBarRoot();
-        return queryFirstFn([
-            (r) => r.querySelector('[data-testid="now-playing-widget"] a[href]'),
-            (r) => r.querySelector('[data-testid="context-item-info-title"] a'),
-            (r) => r.querySelector('.now-playing-bar .now-playing a'),
-            (r) => r.querySelector('.now-playing > a'),
-        ], root);
+        const selector = [
+            '[data-testid="now-playing-widget"] a[href]',
+            '[data-testid="context-item-info-title"] a[href]',
+            '[data-testid="context-item-link"][href]',
+            '.now-playing-bar .now-playing a[href]',
+            '.now-playing > a[href]',
+        ].join(',');
+        try {
+            const list = root.querySelectorAll(selector);
+            if (list && list.length > 0) return Array.from(list);
+            if (root !== document) {
+                const fallback = document.querySelectorAll('[data-testid="now-playing-widget"] a[href]');
+                if (fallback && fallback.length > 0) return Array.from(fallback);
+            }
+        } catch (e) { /* ignore */ }
+        return [];
     }
 
-    function isAdPlayingStrong() {
+    function getAdFingerprint() {
+        const parts = [];
         try {
+            const el = getActiveMediaElement();
+            const sig = getMediaSignature(el);
+            if (sig) parts.push(sig);
+
+            const links = getNowPlayingLinks();
+            if (links.length > 0) {
+                const hrefs = links.map((a) => (a.getAttribute('href') || '').trim()).filter(Boolean);
+                if (hrefs.length > 0) parts.push('h:' + hrefs.join('|'));
+            }
+
             const root = getBarRoot();
-            if (root.querySelector('[data-testid="context-item-info-ad-subtitle"]')) return true;
-            if (root.querySelector('[data-testid="context-item-info-ad-title"]')) return true;
-            if (root.querySelector('[data-testid="now-playing-widget"][aria-label*="Advertisement" i]')) return true;
-            if (root.querySelector('[data-testid="now-playing-widget"][aria-label*="广告"]')) return true;
+            const titleNode = root.querySelector('[data-testid="context-item-info-ad-title"], [data-testid="context-item-info-title"]');
+            if (titleNode) {
+                const txt = (titleNode.textContent || '').trim();
+                if (txt) parts.push('t:' + txt);
+            }
+        } catch (e) { /* ignore */ }
+        return parts.join('||');
+    }
 
-            const subEl = root.querySelector(
-                '[data-testid="context-item-info-subtitles"], [data-testid="context-item-info-artist"]'
-            );
-            if (subEl && AD_TEXT_RE.test((subEl.textContent || '').trim())) return true;
+    function isNormalContentConfirmed() {
+        try {
+            const links = getNowPlayingLinks();
+            for (const link of links) {
+                const parsed = parseHref(link.getAttribute('href') || '');
+                if (parsed && isSpotifyHost(parsed.hostname) && NORMAL_CONTENT_PATH_RE.test(parsed.pathname)) {
+                    return true;
+                }
+            }
 
-            const link = getNowPlayingLink();
-            if (link) {
-                const href = link.getAttribute('href') || '';
-                if (AD_HREF_RE.test(href)) return true;
+            const meta = navigator.mediaSession && navigator.mediaSession.metadata;
+            if (meta) {
+                const title = String(meta.title || '').trim();
+                const artist = String(meta.artist || '').trim();
+                if (title && artist && !AD_MEDIA_TITLE_RE.test(title)) {
+                    return true;
+                }
             }
         } catch (e) { /* ignore */ }
         return false;
+    }
+
+    function detectAdReason() {
+        try {
+            const root = getBarRoot();
+
+            if (
+                root.querySelector('[data-testid="context-item-info-ad-subtitle"], [data-testid="context-item-info-ad-title"], [data-testid="ad-link"], [data-testid="advertisement-text"]') ||
+                document.querySelector('[data-testid="context-item-info-ad-subtitle"], [data-testid="context-item-info-ad-title"]')
+            ) {
+                return 'ad-testid';
+            }
+
+            const widget = root.querySelector('[data-testid="now-playing-widget"]') || document.querySelector('[data-testid="now-playing-widget"]');
+            if (widget) {
+                const aria = (widget.getAttribute('aria-label') || '').trim();
+                if (aria && AD_ARIA_RE.test(aria)) return 'widget-aria';
+            }
+
+            const textNodes = root.querySelectorAll(
+                '[data-testid="context-item-info-subtitles"], [data-testid="context-item-info-artist"], [data-testid="context-item-info-title"], [data-testid="context-item-link"]'
+            );
+            for (const node of textNodes) {
+                const txt = (node.textContent || '').trim();
+                if (txt && AD_TEXT_RE.test(txt)) return 'ad-text';
+            }
+
+            const links = getNowPlayingLinks();
+            for (const link of links) {
+                const parsed = parseHref(link.getAttribute('href') || '');
+                if (!parsed) continue;
+                if (isSpotifyHost(parsed.hostname)) {
+                    if (AD_PATH_RE.test(parsed.pathname)) return 'ad-path';
+                } else if (/^https?:$/i.test(parsed.protocol)) {
+                    return 'external-link';
+                }
+            }
+
+            const meta = navigator.mediaSession && navigator.mediaSession.metadata;
+            if (meta) {
+                const title = String(meta.title || '').trim();
+                const artist = String(meta.artist || '').trim();
+                const album = String(meta.album || '').trim();
+                if (title && !artist && !album && AD_MEDIA_TITLE_RE.test(title)) {
+                    return 'media-session';
+                }
+            }
+
+            const docTitle = String(document.title || '').trim();
+            if (docTitle && AD_DOC_TITLE_RE.test(docTitle)) {
+                return 'doc-title';
+            }
+        } catch (e) { /* ignore */ }
+        return '';
+    }
+
+    function isAdPlayingStrong() {
+        return Boolean(detectAdReason());
     }
 
     function isAdPlaying() {
@@ -488,12 +1258,20 @@
         if (!skipActive) return false;
 
         try {
-            const link = getNowPlayingLink();
-            if (link) {
-                const href = link.getAttribute('href') || '';
-                if (AD_HREF_RE.test(href)) return true;
-                if (!href && currentSkipTicks <= CONFIG.emptyHrefGraceTicks) return true;
-            } else if (currentSkipTicks <= CONFIG.emptyHrefGraceTicks) {
+            const links = getNowPlayingLinks();
+            if (links.length > 0) {
+                let hasAnyNonEmptyHref = false;
+                for (const link of links) {
+                    const rawHref = (link.getAttribute('href') || '').trim();
+                    if (!rawHref) continue;
+                    hasAnyNonEmptyHref = true;
+                    const parsed = parseHref(rawHref);
+                    if (!parsed) continue;
+                    if (isSpotifyHost(parsed.hostname) && AD_PATH_RE.test(parsed.pathname)) return true;
+                    if (!isSpotifyHost(parsed.hostname) && /^https?:$/i.test(parsed.protocol)) return true;
+                }
+                if (!hasAnyNonEmptyHref && currentSkipTicks <= CONFIG.emptyHrefGraceTicks) return true;
+            } else if (currentSkipTicks <= CONFIG.emptyHrefGraceTicks && !isNormalContentConfirmed()) {
                 return true;
             }
         } catch (e) { /* ignore */ }
@@ -501,15 +1279,41 @@
     }
 
     // ==================== Ad skipping ====================
-    function scheduleSkip() {
-        if (skipDebounce || skipActive) return;
+    function maybeResetForNextBackToBackAd() {
+        const fp = getAdFingerprint();
+        if (!fp) return;
+        if (currentAdFingerprint && fp !== currentAdFingerprint) {
+            if (totalAdBurstClears < CONFIG.maxBurstClears) {
+                log(`back-to-back ad detected, resetting per-ad budget (burst clears: ${totalAdBurstClears}/${CONFIG.maxBurstClears})`);
+                resetSingleAdAttempt(fp);
+            }
+        } else if (!currentAdFingerprint) {
+            currentAdFingerprint = fp;
+        }
+    }
+
+    function scheduleSkip(immediate = false) {
+        if (skipActive) return;
+
+        maybeResetForNextBackToBackAd();
 
         if (adSessionGaveUp) {
-            const el = getActiveMediaElement();
-            if (el) muteElementSafely(el);
+            for (const el of getCandidateAdElements()) {
+                muteElementSafely(el);
+            }
             return;
         }
 
+        if (immediate) {
+            if (skipDebounce) {
+                clearTimeout(skipDebounce);
+                skipDebounce = null;
+            }
+            skipAd();
+            return;
+        }
+
+        if (skipDebounce) return;
         skipDebounce = setTimeout(() => {
             skipDebounce = null;
             skipAd();
@@ -517,10 +1321,12 @@
     }
 
     function skipAd() {
-        if (skipActive || adSessionGaveUp) return;
-        const el = getActiveMediaElement();
-        if (!el) { log('skipAd: no active media element'); return; }
-        if (!isAdPlayingStrong()) { log('skipAd: strong signal gone'); return; }
+        if (skipActive) return;
+        maybeResetForNextBackToBackAd();
+        if (adSessionGaveUp) return;
+
+        const reason = detectAdReason();
+        if (!reason) { log('skipAd: strong signal gone'); return; }
 
         if (resumeTimer) {
             clearTimeout(resumeTimer);
@@ -530,42 +1336,133 @@
         skipActive = true;
         skipStart = Date.now();
         currentSkipTicks = 0;
+        stage1ReadyTicks = 0;
+        stage1NoMetaTicks = 0;
+        stage1InterferenceCount = 0;
+        lastStage1DriveAt = 0;
         adEndConfirmCount = 0;
         wePausedIt = false;
+        nonAdSince = 0;
+        currentAdFingerprint = getAdFingerprint() || currentAdFingerprint;
 
-        log(`skipping ad (session clears so far: ${adSessionClears})`);
-        clearAdMedia(el);
+        log(`skipping ad [reason=${reason}] (ad clears: ${adSessionClears}/${CONFIG.maxClearsPerAd}, burst: ${totalAdBurstClears}/${CONFIG.maxBurstClears})`);
+        driveAdSkipStep();
         startSkipInterval();
+    }
+
+    function fastFinishAdMedia(el) {
+        if (!el || isMediaElementDead(el)) return { hasMetadata: false, acted: false };
+        muteElementSafely(el);
+        setFastRateSafely(el);
+
+        let hasMetadata = false;
+        let acted = false;
+        try {
+            if (el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0) {
+                hasMetadata = true;
+                const targetTime = Math.max(0, el.duration - 0.05);
+
+                if (
+                    el.__adSkipperLastSeekTarget > 0 &&
+                    el.currentTime < el.__adSkipperLastSeekTarget - 1.0
+                ) {
+                    stage1InterferenceCount++;
+                    log(`seek bounce interference detected (#${stage1InterferenceCount}, current=${el.currentTime.toFixed(2)}s, target=${el.__adSkipperLastSeekTarget.toFixed(2)}s)`);
+                }
+
+                if (el.currentTime < targetTime - 0.15) {
+                    el.currentTime = targetTime;
+                    el.__adSkipperLastSeekTarget = targetTime;
+                    acted = true;
+                    log(`Stage 1 fastFinish: sought to ${targetTime.toFixed(2)}s / ${el.duration.toFixed(2)}s`);
+                }
+            }
+            if (el.paused && !el.ended && hasMediaSource(el)) {
+                el.play().catch(() => {});
+            }
+        } catch (e) {
+            stage1InterferenceCount++;
+            log('fastFinishAdMedia seek failed', e);
+        }
+        return { hasMetadata, acted };
     }
 
     function clearAdMedia(el) {
         if (!el || isMediaElementDead(el)) return false;
-        const currentSrc = el.currentSrc || el.src || el.getAttribute('src') || '';
+        muteElementSafely(el);
 
-        if (adSessionClears >= CONFIG.maxClearsPerAd) {
-            muteElementSafely(el);
+        const sig = getMediaSignature(el);
+        if (adSessionClears >= CONFIG.maxClearsPerAd || totalAdBurstClears >= CONFIG.maxBurstClears) {
             return false;
         }
 
-        if (adSessionClears > 0 && (currentSrc === '' || currentSrc === lastClearedSrc)) {
+        if (adSessionClears > 0 && (!sig || sig === lastClearedSig)) {
             try {
                 if (!el.paused) { el.pause(); wePausedIt = true; }
             } catch (e) { /* ignore */ }
             return false;
         }
 
+        if (!sig) return false;
+
         try {
             if (!el.paused) el.pause();
+            try { if (el.srcObject) el.srcObject = null; } catch (e) { /* ignore */ }
             el.removeAttribute('src');
             el.load();
+            el.__adSkipperLastSeekTarget = -1;
             wePausedIt = true;
-            lastClearedSrc = currentSrc;
+            lastClearedSig = sig;
             adSessionClears++;
-            log(`clearAdMedia #${adSessionClears}/${CONFIG.maxClearsPerAd}`);
+            totalAdBurstClears++;
+            log(`Stage 2 clearAdMedia #${adSessionClears}/${CONFIG.maxClearsPerAd} (burst ${totalAdBurstClears}/${CONFIG.maxBurstClears})`);
             return true;
         } catch (e) {
             log('clearAdMedia failed', e);
             return false;
+        }
+    }
+
+    function shouldUseStage2() {
+        if (stage1InterferenceCount >= CONFIG.interferenceFallbackCount) return true;
+        if (stage1ReadyTicks >= CONFIG.seekFallbackTicks) return true;
+        if (stage1NoMetaTicks >= CONFIG.noMetadataFallbackTicks) return true;
+        return false;
+    }
+
+    function driveAdSkipStepThrottled() {
+        const now = Date.now();
+        if (now - lastStage1DriveAt < CONFIG.skipCheckIntervalMs) return;
+        driveAdSkipStep();
+    }
+
+    function driveAdSkipStep() {
+        lastStage1DriveAt = Date.now();
+        maybeResetForNextBackToBackAd();
+
+        const candidates = getCandidateAdElements();
+        if (candidates.length === 0) return;
+
+        if (!shouldUseStage2()) {
+            let anyMeta = false;
+            for (const el of candidates) {
+                const res = fastFinishAdMedia(el);
+                if (res.hasMetadata) anyMeta = true;
+            }
+            if (anyMeta) {
+                stage1ReadyTicks++;
+            } else {
+                stage1NoMetaTicks++;
+            }
+            return;
+        }
+
+        for (const el of candidates) {
+            if (adSessionClears < CONFIG.maxClearsPerAd && totalAdBurstClears < CONFIG.maxBurstClears) {
+                clearAdMedia(el);
+            } else {
+                fastFinishAdMedia(el);
+            }
         }
     }
 
@@ -595,17 +1492,11 @@
                 return;
             }
 
-            const el = getActiveMediaElement();
-            if (el) {
-                if (isAdPlayingStrong()) {
-                    clearAdMedia(el);
-                } else {
-                    try {
-                        if (!el.paused) {
-                            el.pause();
-                            wePausedIt = true;
-                        }
-                    } catch (e) { /* ignore */ }
+            if (isAdPlayingStrong()) {
+                driveAdSkipStep();
+            } else {
+                for (const el of getCandidateAdElements()) {
+                    muteElementSafely(el);
                 }
             }
         }, CONFIG.skipCheckIntervalMs);
@@ -625,24 +1516,18 @@
         wePausedIt = false;
 
         if (gaveUp) {
-            const activeEl = getActiveMediaElement();
-            if (activeEl) {
-                muteElementSafely(activeEl);
-                if (didPause && activeEl.paused) {
-                    try { activeEl.play().catch(() => {}); } catch (e) { /* ignore */ }
+            for (const el of getCandidateAdElements()) {
+                muteElementSafely(el);
+                setFastRateSafely(el);
+                if (el.paused && hasMediaSource(el)) {
+                    try { el.play().catch(() => {}); } catch (e) { /* ignore */ }
                 }
             }
             return;
         }
 
-        restoreMutedElements();
-
-        if (!didPause) {
-            resetAdSession();
-            log('ad ended, no resume needed');
-            return;
-        }
-        log(`ad ended (session cleared ${adSessionClears}x), scheduling resume`);
+        restoreModifiedElements();
+        log(`ad ended (didPause=${didPause}, clears=${adSessionClears}), scheduling resume check`);
 
         resumeTimer = setTimeout(() => {
             resumeTimer = null;
@@ -652,19 +1537,15 @@
             }
 
             resetAdSession();
+            scheduleBadgeSync();
 
             const activeEl = getActiveMediaElement();
-            if (!activeEl || isMediaElementDead(activeEl)) {
-                log('resume aborted: no alive mediaElement');
-                return;
-            }
-            if (!activeEl.paused) {
+            if (activeEl && !isMediaElementDead(activeEl) && !activeEl.paused) {
                 log('resume skipped: active media already playing');
                 return;
             }
 
             const btn = getPlayButton();
-
             if (btn && buttonShowsPlay(btn)) {
                 try {
                     btn.click();
@@ -673,10 +1554,15 @@
                 } catch (e) { /* ignore */ }
             }
 
+            if (!didPause || !activeEl || isMediaElementDead(activeEl)) {
+                return;
+            }
+
             const triggerButtonFallback = () => {
                 if (skipActive || isAdPlayingStrong()) return;
                 const currentEl = getActiveMediaElement();
                 if (currentEl && !currentEl.paused) return;
+
                 const currentBtn = getPlayButton();
                 if (currentBtn && !buttonShowsPause(currentBtn)) {
                     try {
@@ -698,7 +1584,6 @@
             Promise.resolve()
                 .then(() => activeEl.play())
                 .then(() => {
-                    // even if slow loading leaves paused=true when play() resolves, clean up the timer and rely on the fallback
                     clearTimeout(fallbackTimer);
                     fallbackDone = true;
                     if (!activeEl.paused) {
@@ -718,7 +1603,7 @@
     function injectConnHooks() {
         try {
             const WS = pageWindow.WebSocket;
-            if (!WS || WS.__adSkipperWsHookedV34) return;
+            if (!WS || WS.__adSkipperWsHookedV39) return;
             const Wrapped = new Proxy(WS, {
                 construct(target, args) {
                     const socket = Reflect.construct(target, args, target);
@@ -726,7 +1611,7 @@
                     return socket;
                 },
             });
-            try { Object.defineProperty(WS, '__adSkipperWsHookedV34', { value: true }); } catch (e) { /* ignore */ }
+            try { Object.defineProperty(WS, '__adSkipperWsHookedV39', { value: true }); } catch (e) { /* ignore */ }
             pageWindow.WebSocket = Wrapped;
             log('websocket hook installed');
         } catch (e) {
@@ -744,7 +1629,6 @@
             socket.addEventListener('close', (ev) => {
                 if (ev && ev.wasClean) return;
                 log('spotify socket closed uncleanly:', url);
-                // give Spotify's own reconnect logic 5s before stepping in
                 setTimeout(() => {
                     if (document.visibilityState !== 'visible') {
                         pendingRecoveryReason = 'ws-close';
@@ -772,7 +1656,7 @@
                 'position:fixed;left:50%;top:calc(env(safe-area-inset-top,0px) + 12px);transform:translateX(-50%);' +
                 'z-index:2147483647;max-width:86vw;padding:6px 12px;border-radius:999px;' +
                 'background:rgba(0,0,0,.82);color:#fff;font:12px/1.5 system-ui,sans-serif;' +
-                'text-align:center;pointer-events:none;transition:opacity .2s ease;opacity:1';
+                'text-align:center;pointer-events:none;transition:opacity .2s ease;opacity:1;';
             document.body.appendChild(toastEl);
         }
         toastEl.textContent = text;
@@ -789,7 +1673,14 @@
     function trackPlaybackProgress(now) {
         const el = getActiveMediaElement();
         if (!el) {
+            lastTrackedEl = null;
             lastMediaTime = -1;
+            lastAdvanceAt = now;
+            return;
+        }
+        if (el !== lastTrackedEl) {
+            lastTrackedEl = el;
+            lastMediaTime = el.currentTime;
             lastAdvanceAt = now;
             return;
         }
@@ -797,30 +1688,29 @@
             if (el.currentTime !== lastMediaTime) {
                 lastMediaTime = el.currentTime;
                 lastAdvanceAt = now;
+                playClickSawProgress = true;
             }
         } else {
-            // do not reset lastAdvanceAt while paused; otherwise a stalled player
-            // woken by play() would look recovered just because currentTime moved (see recoverySucceeded)
             lastMediaTime = el.currentTime;
         }
     }
 
     function computeBroken(now = Date.now()) {
-        if (!CONFIG.connGuard || skipActive || adSessionGaveUp) return false;
+        if (!CONFIG.connGuard || skipActive || adSessionGaveUp || resumeTimer) return false;
 
         const btn = getPlayButton();
         const uiPlaying = btn ? buttonShowsPause(btn) : false;
         const el = getActiveMediaElement();
         const mediaPlaying = Boolean(el && !el.paused && !el.ended);
 
-        // UI and media both say "not playing": treat it as a user pause
         if (!uiPlaying && !mediaPlaying) return false;
         if (!el || el.ended) return false;
 
-        // UI says playing but media stopped: the most common stall after returning to foreground
         if (el.paused) return uiPlaying;
 
-        return now - lastAdvanceAt >= CONFIG.stallMs;
+        const isBuffering = el.networkState === 2 && el.readyState < 3;
+        const threshold = isBuffering ? CONFIG.bufferingStallMs : CONFIG.stallMs;
+        return now - lastAdvanceAt >= threshold;
     }
 
     function resetConnGuard() {
@@ -831,15 +1721,15 @@
 
     function scheduleRecovery(reason) {
         if (!CONFIG.connGuard || recoveryTimer || recoveryProbeTimer || reloadTimer) return;
-        if (skipActive || adSessionGaveUp) return;
+        if (skipActive || adSessionGaveUp || resumeTimer) return;
         if (document.visibilityState !== 'visible') {
             pendingRecoveryReason = reason;
             return;
         }
 
         const now = Date.now();
-        if (now - lastRecoveryAt < 15000) return;
-        lastRecoveryAt = now;
+        if (now < nextRecoveryAllowedAt) return;
+        nextRecoveryAllowedAt = now + 15000;
 
         log('connection recovery scheduled:', reason);
         toast(t('recovering'), 4000);
@@ -853,12 +1743,15 @@
         if (skipActive || adSessionGaveUp) return;
         log('recovering:', reason);
 
-        // dispatch an online event so Spotify's own network listener reconnects
-        try { pageWindow.dispatchEvent(new pageWindow.Event('online')); } catch (e) { /* ignore */ }
+        isSyntheticOnline = true;
+        try {
+            pageWindow.dispatchEvent(new pageWindow.Event('online'));
+        } catch (e) { /* ignore */ } finally {
+            isSyntheticOnline = false;
+        }
 
-        // nudge the media layer too (not during ads)
         const el = getActiveMediaElement();
-        if (el && el.paused && !el.ended) {
+        if (el && el.paused && !el.ended && hasMediaSource(el)) {
             try { el.play().catch(() => {}); } catch (e) { /* ignore */ }
         }
 
@@ -876,7 +1769,7 @@
             if (navigator.onLine === false) {
                 toast(t('offline'), 5000);
                 pendingRecoveryReason = reason;
-                lastRecoveryAt = Date.now() + 40000; // avoid a toast every 15s while offline
+                nextRecoveryAllowedAt = Date.now() + 55000;
                 return;
             }
             probeServer().then((reachable) => {
@@ -888,7 +1781,7 @@
                 if (!reachable) {
                     toast(t('networkPending'), 5000);
                     pendingRecoveryReason = reason;
-                    lastRecoveryAt = Date.now() + 40000;
+                    nextRecoveryAllowedAt = Date.now() + 55000;
                     return;
                 }
                 maybeReload(reason);
@@ -901,7 +1794,6 @@
         const el = getActiveMediaElement();
         const mediaPlaying = Boolean(el && !el.paused && !el.ended);
 
-        // recovery triggered by a play click that did nothing: only success once playback actually starts
         if (reason === 'play-click-no-effect') {
             return mediaPlaying && now - lastAdvanceAt < CONFIG.stallMs;
         }
@@ -909,28 +1801,35 @@
     }
 
     function probeServer(timeoutMs = 4000) {
-        return new Promise((resolve) => {
-            let img;
-            try {
-                img = new Image();
-            } catch (e) {
-                resolve(true); // if Image is unavailable, do not block auto reload
-                return;
-            }
-            let done = false;
-            const finish = (ok) => {
-                if (done) return;
-                done = true;
-                clearTimeout(timer);
-                img.onload = null;
-                img.onerror = null;
-                resolve(ok);
-            };
-            const timer = setTimeout(() => finish(false), timeoutMs);
-            img.onload = () => finish(true);
-            img.onerror = () => finish(false);
-            img.src = '/favicon.ico?connect_probe=' + Date.now();
-        });
+        if (typeof fetch === 'function') {
+            return new Promise((resolve) => {
+                const controller = typeof AbortController === 'function' ? new AbortController() : null;
+                let done = false;
+                const finish = (ok) => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    resolve(ok);
+                };
+                const timer = setTimeout(() => {
+                    if (controller) {
+                        try { controller.abort(); } catch (e) { /* ignore */ }
+                    }
+                    finish(false);
+                }, timeoutMs);
+
+                fetch(location.origin + '/?connect_probe=' + Date.now(), {
+                    method: 'HEAD',
+                    cache: 'no-store',
+                    credentials: 'omit',
+                    signal: controller ? controller.signal : undefined,
+                })
+                    .then(() => finish(true))
+                    .catch(() => finish(false));
+            });
+        }
+
+        return Promise.resolve(navigator.onLine !== false);
     }
 
     function maybeReload(reason) {
@@ -940,7 +1839,7 @@
         if (last && Date.now() - last < CONFIG.reloadCooldownMs) {
             log('auto reload suppressed by cooldown');
             toast(t('reloadSuppressed'), 4000);
-            lastRecoveryAt = Date.now() + 40000;
+            nextRecoveryAllowedAt = Date.now() + 55000;
             resetConnGuard();
             return;
         }
@@ -957,31 +1856,37 @@
         }, 800);
     }
 
-    // after an auto reload, wait for the player to initialize then click play (audibility depends on autoplay policy)
     function maybeResumeAfterReload() {
         if (readSession('__adSkipperWasPlaying') !== '1') return;
         try { sessionStorage.removeItem('__adSkipperWasPlaying'); } catch (e) { /* ignore */ }
 
         toast(t('reloadedResuming'), 5000);
-        setTimeout(() => {
-            try {
-                const btn = getPlayButton();
-                if (btn && buttonShowsPlay(btn)) {
-                    btn.click();
-                    log('post-reload play click sent');
-                }
-            } catch (e) { /* ignore */ }
 
-            setTimeout(() => {
-                const el = getActiveMediaElement();
-                if (!el || el.ended || !el.paused) return;
-                try {
-                    el.play().catch(() => toast(t('reloadedManual'), 5000));
-                } catch (e) {
-                    toast(t('reloadedManual'), 5000);
-                }
-            }, 1500);
-        }, 2500);
+        queryAsync(() => getPlayButton(), CONFIG.barTimeoutMs)
+            .then((btn) => {
+                setTimeout(() => {
+                    try {
+                        const liveBtn = (btn && btn.isConnected) ? btn : getPlayButton();
+                        if (liveBtn && buttonShowsPlay(liveBtn)) {
+                            liveBtn.click();
+                            log('post-reload play click sent');
+                        }
+                    } catch (e) { /* ignore */ }
+
+                    setTimeout(() => {
+                        const el = getActiveMediaElement();
+                        if (!el || el.ended || !el.paused || !hasMediaSource(el)) return;
+                        try {
+                            el.play().catch(() => toast(t('reloadedManual'), 5000));
+                        } catch (e) {
+                            toast(t('reloadedManual'), 5000);
+                        }
+                    }, 1500);
+                }, 400);
+            })
+            .catch(() => {
+                toast(t('reloadedManual'), 5000);
+            });
     }
 
     function connWatchdogTick(now) {
@@ -1032,7 +1937,8 @@
             }, CONFIG.resumeCheckDelayMs);
         });
 
-        window.addEventListener('online', () => {
+        pageWindow.addEventListener('online', () => {
+            if (isSyntheticOnline) return;
             if (document.visibilityState !== 'visible') {
                 pendingRecoveryReason = 'online';
                 return;
@@ -1042,15 +1948,32 @@
             }, CONFIG.resumeCheckDelayMs);
         }, { passive: true });
 
-        // 7s after a Play click with no playback -> the player is probably stalled
         document.addEventListener('click', (e) => {
             const target = e.target;
-            if (!target || !target.closest) return;
-            const btn = target.closest('[data-testid="control-button-playpause"]');
-            if (!btn || !buttonShowsPlay(btn)) return;
-            setTimeout(() => {
-                if (document.visibilityState !== 'visible' || skipActive) return;
+            if (!target) return;
+            const playBtn = getPlayButton();
+            if (!playBtn || !playBtn.contains(target)) return;
+
+            if (buttonShowsPause(playBtn)) {
+                if (playClickCheckTimer) {
+                    clearTimeout(playClickCheckTimer);
+                    playClickCheckTimer = null;
+                }
+                return;
+            }
+
+            if (!buttonShowsPlay(playBtn)) return;
+
+            if (playClickCheckTimer) clearTimeout(playClickCheckTimer);
+            const elAtClick = getActiveMediaElement();
+            playClickBaselineTime = elAtClick ? elAtClick.currentTime : -1;
+            playClickSawProgress = false;
+
+            playClickCheckTimer = setTimeout(() => {
+                playClickCheckTimer = null;
+                if (document.visibilityState !== 'visible' || skipActive || playClickSawProgress) return;
                 const el = getActiveMediaElement();
+                if (el && el.currentTime !== playClickBaselineTime && !el.paused) return;
                 const currentBtn = getPlayButton();
                 const stillNotPlaying = (!el || el.paused || el.ended) &&
                     (!currentBtn || buttonShowsPlay(currentBtn));
@@ -1063,6 +1986,8 @@
 
     // ==================== Main flow & SPA guard ====================
     async function main() {
+        scanExistingMediaElements();
+        bindMediaCardHandlers();
         try {
             const bar = await queryAsync(BAR_SELECTORS, CONFIG.barTimeoutMs);
             await queryAsync(() => getPlayButton(), CONFIG.barTimeoutMs);
@@ -1070,6 +1995,7 @@
             startWatchdog();
             initConnGuard();
             maybeResumeAfterReload();
+            scheduleBadgeSync();
             log('main ready');
         } catch (e) {
             log('main failed:', e.message);
@@ -1089,12 +2015,11 @@
             bodyCheckTimer = setTimeout(() => {
                 bodyCheckTimer = null;
                 if (isAdPlayingStrong()) {
+                    nonAdSince = 0;
                     if (!skipActive) scheduleSkip();
                 } else {
-                    // fixed: removed the adSessionGaveUp shortcut; reset only when the route is normal content and the strong ad signal is gone
-                    const link = getNowPlayingLink();
-                    const href = link ? (link.getAttribute('href') || '') : '';
-                    if (!skipActive && NORMAL_CONTENT_HREF_RE.test(href)) {
+                    syncMediaCardLikeBadge();
+                    if (!skipActive && isNormalContentConfirmed()) {
                         resetAdSession();
                     }
                 }
@@ -1107,7 +2032,7 @@
             subtree: true,
             characterData: true,
             attributes: true,
-            attributeFilter: ['title', 'aria-label', 'href'],
+            attributeFilter: ['title', 'aria-label', 'aria-checked', 'href', 'data-testid', 'disabled', 'aria-disabled'],
         });
 
         if (!skipActive && isAdPlayingStrong()) scheduleSkip();
@@ -1117,15 +2042,30 @@
         if (watchdogInterval) return;
         watchdogInterval = setInterval(() => {
             const now = Date.now();
+            scanExistingMediaElements();
             pruneTrackedElements();
             if (CONFIG.connGuard) connWatchdogTick(now);
 
-            if ((adSessionGaveUp || adSessionClears > 0) && !skipActive && !isAdPlayingStrong()) {
-                const link = getNowPlayingLink();
-                const href = link ? (link.getAttribute('href') || '') : '';
-                // an empty href is just a transient bar re-render, not "ad ended"; otherwise counters reset too early
-                if (NORMAL_CONTENT_HREF_RE.test(href)) {
-                    resetAdSession();
+            const adStrong = isAdPlayingStrong();
+            if (adStrong) {
+                nonAdSince = 0;
+                if (!skipActive) scheduleSkip();
+            } else {
+                syncMediaCardLikeBadge();
+                if ((adSessionGaveUp || adSessionClears > 0 || totalAdBurstClears > 0) && !skipActive) {
+                    if (isNormalContentConfirmed()) {
+                        resetAdSession();
+                    } else {
+                        const el = getActiveMediaElement();
+                        if (el && !el.paused && !el.ended) {
+                            if (!nonAdSince) nonAdSince = now;
+                            if (now - nonAdSince >= CONFIG.adResetQuietMs) {
+                                resetAdSession();
+                            }
+                        } else {
+                            nonAdSince = 0;
+                        }
+                    }
                 }
             }
 
@@ -1151,7 +2091,9 @@
         if (recoveryProbeTimer) clearTimeout(recoveryProbeTimer);
         if (reloadTimer) clearTimeout(reloadTimer);
         if (visualCheckTimer) clearTimeout(visualCheckTimer);
+        if (playClickCheckTimer) clearTimeout(playClickCheckTimer);
         if (toastTimer) clearTimeout(toastTimer);
+        for (const id of badgeSyncTimers) clearTimeout(id);
         for (const el of Array.from(trackedElements)) {
             cleanupMediaElement(el);
         }
