@@ -23,7 +23,13 @@ A userscript for the Spotify Web Player that detects audio ads, mutes and fast-f
 
 The script requests `unsafeWindow` so it can hook Spotify's media elements, Media Session, and WebSocket in the page context. It has no analytics, remote code, or data collection. Its only explicit network probe is a same-origin `HEAD` request to `open.spotify.com` used to check connectivity before an automatic reload.
 
-## Limitations
+## Known Limitations & Compatibility
+
+- This script is primarily developed and tested on mobile browsers (e.g. Android browsers with userscript support).
+- On some desktop browsers / accounts / regions, Spotify Web Player enforces stricter ad playback checks. Interrupting the ad stream may cause the player to pause and freeze at 0:00 until the page is refreshed or the script is disabled.
+- Do not combine this script with network-level ad blockers (uBlock Origin, Brave Shields, AdGuard) on open.spotify.com, as blocking ad requests also freezes playback.
+- This is a personal project maintained in my spare time—if it freezes on your desktop browser, please try a desktop-focused blocker instead.
+
 
 - Ad and Like-button detection depends on Spotify's current DOM, labels, and Media Session behavior; a redesign may require an update.
 - It handles audio ads in media elements, not page-level interstitials or every possible server-side stream switch.
