@@ -4,7 +4,7 @@ A userscript for the Spotify Web Player that detects audio ads, mutes and fast-f
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Version:** 3.9.4
+**Version:** 3.9.5
 
 - [Install from Greasy Fork](https://greasyfork.org/en/scripts/603454)
 - [Install from GitHub](https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js)

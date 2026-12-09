@@ -4,7 +4,7 @@
 
 [English](README.md) | **简体中文**
 
-**版本：** 3.9.4
+**版本：** 3.9.5
 
 - [从 Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/603454)
 - [从 GitHub 安装](https://raw.githubusercontent.com/devycx/spotify-ad-skipper/main/spotify-ad-skipper.user.js)
