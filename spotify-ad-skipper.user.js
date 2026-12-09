@@ -3,7 +3,7 @@
 // @name:en      Spotify Ad Skipper - Auto-Skip Ads & Resume on Web Player
 // @name:zh-CN   Spotify 网页版广告跳过 (自动恢复播放)
 // @namespace    https://github.com/devycx/spotify-ad-skipper
-// @version      3.9.5
+// @version      3.9.6
 // @description  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
 // @description:en  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
 // @description:zh-CN  轻量级 Spotify 网页版音频广告拦截：结合 DOM 与 MediaSession 钩子提前识别并预静音广告，自动在锁屏媒体卡片同步已点赞 ♥ 标识并映射点赞/取消点赞按钮，优先无损快进触发自然结束并按需回退切断源，支持连播广告与后台事件驱动，并在后台/切网导致播放器假死时自动恢复。
