@@ -3,7 +3,7 @@
 // @name:en      Spotify Ad Skipper - Auto-Skip Ads & Resume on Web Player
 // @name:zh-CN   Spotify 网页版广告跳过 (自动恢复播放)
 // @namespace    https://github.com/devycx/spotify-ad-skipper
-// @version      3.9.3
+// @version      3.9.4
 // @description  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
 // @description:en  Lightweight Spotify audio ad blocker for the web player: skips ads automatically and resumes your music, syncs a ♥ liked badge and maps Like / Unlike onto the lock-screen media card, handles back-to-back ads and background playback, and recovers a frozen player after backgrounding or network changes.
 // @description:zh-CN  轻量级 Spotify 网页版音频广告拦截：结合 DOM 与 MediaSession 钩子提前识别并预静音广告，自动在锁屏媒体卡片同步已点赞 ♥ 标识并映射点赞/取消点赞按钮，优先无损快进触发自然结束并按需回退切断源，支持连播广告与后台事件驱动，并在后台/切网导致播放器假死时自动恢复。
@@ -127,11 +127,11 @@
     const AD_TEXT_RE = /^(advertisement|sponsored|spotify\s*ad|learn\s+more|广告|廣告|赞助|贊助|赞助内容|贊助內容|了解更多|広告|광고|anuncio|publicit[eé]|werbung)$/i;
     const AD_ARIA_RE = /\b(advertisement|sponsored)\b|(广告|廣告|赞助|贊助|広告|광고|anuncio|publicit[eé]|werbung)/i;
     const AD_MEDIA_TITLE_RE = /^(advertisement|sponsored|spotify|spotify\s*ad|广告|廣告|広告|광고|anuncio|publicit[eé]|werbung)$/i;
-    const AD_DOC_TITLE_RE = /^(advertisement|广告|廣告)(\s*[·•\-–—]\s*spotify)?$/i;
+    const AD_DOC_TITLE_RE = /^(advertisement|anuncio|publicidad|publicit[eé]|werbung|广告|廣告)(\s*[·\-—]\s*spotify)?$/i;
 
     // \b keeps English from matching playlist/player; Chinese has no trailing anchor so compounds still match
-    const PLAY_LABEL_RE = /^(?:(play|resume)\b|播放)/i;
-    const PAUSE_LABEL_RE = /^(?:pause\b|暂停|暫停)/i;
+    const PLAY_LABEL_RE = /^(?:play|resume|reproducir|lire|wiedergeben)\b|播放|再生|재생/i;
+    const PAUSE_LABEL_RE = /^(?:pause|pausar|mettre en pause|pausieren)\b|暂停|暫停|一時停止|일시정지/i;
     const LIKE_LABEL_RE = /(\blike\b|\bunlike\b|\bheart\b|add to liked|save to your library|add to your library|add to playlist|remove from your library|remove from liked|喜欢|喜歡|喜爱|喜愛|已点赞|已按讚|音乐库|音樂庫|收藏|点赞|按讚)/i;
     const UNLIKED_STATE_RE = /(^(like|save|喜欢|喜歡|点赞|收藏)\b|save to|add to liked|add to your library|保存到|保存至|添加到.*已点赞|添加到.*喜欢|添加到.*音乐库|儲存至|加入.*喜歡|加入.*音樂庫)/i;
     const LIKED_STATE_RE = /(\bunlike\b|remove from|add to playlist|已保存|已添加|已儲存|已喜欢|已喜歡|取消喜欢|取消喜歡|取消点赞|取消按讚|从.*移除|從.*移除)/i;
