@@ -30,7 +30,6 @@ The script requests `unsafeWindow` so it can hook Spotify's media elements, Medi
 - Do not combine this script with network-level ad blockers (uBlock Origin, Brave Shields, AdGuard) on open.spotify.com, as blocking ad requests also freezes playback.
 - This is a personal project maintained in my spare time—if it freezes on your desktop browser, please try a desktop-focused blocker instead.
 
-
 - Ad and Like-button detection depends on Spotify's current DOM, labels, and Media Session behavior; a redesign may require an update.
 - It handles audio ads in media elements, not page-level interstitials or every possible server-side stream switch.
 - If the browser or OS freezes or kills the tab, the script cannot run. Background playback still depends on the browser and device battery settings.
